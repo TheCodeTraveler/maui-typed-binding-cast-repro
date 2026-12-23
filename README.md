@@ -25,6 +25,6 @@ workaround: vm => vm.AnyNumber | Picker.SelectedIndex = 2 | view model = 2
 - **Same cause, but it doesn't build:** `(double)vm.Number` with an `int`, even with a one-way binding. Try it with `dotnet build -c Release -p:NumberCast=true`: error CS8121 in the generated setter.
 - **Workaround:** remove the cast. `SetBinding` accepts a getter of any type.
 - **Generated code:** `obj/generated/Microsoft.Maui.Controls.BindingSourceGen/`.
-- **Possible fix:** [fix.patch](fix.patch), against dotnet/maui [`4ad9e35`](https://github.com/dotnet/maui/tree/4ad9e3532498c2a020e208dcc73b72aaea3dce92), with tests.
+- **Possible fix:** [fix.patch](fix.patch), against dotnet/maui [`b90afec`](https://github.com/dotnet/maui/tree/b90afec4483bfa8ca6ba8ba66346c896e8e80cd8) (`main` on 2026-12-23), with tests.
 
 The [workflow](.github/workflows/repro.yml) runs `bug`, `control` and `workaround` on Linux and Windows. It is green only when the bug loses the edit and the other two keep it.

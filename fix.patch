@@ -1,8 +1,8 @@
 diff --git a/src/Controls/src/BindingSourceGen/BindingCodeWriter.cs b/src/Controls/src/BindingSourceGen/BindingCodeWriter.cs
-index 00b64f30ef..0c40d3232c 100644
+index 9587045..4855f56 100644
 --- a/src/Controls/src/BindingSourceGen/BindingCodeWriter.cs
 +++ b/src/Controls/src/BindingSourceGen/BindingCodeWriter.cs
-@@ -767,10 +767,13 @@ public static class BindingCodeWriter
+@@ -838,10 +838,13 @@ public static class BindingCodeWriter
  
  		private void AppendUnsafeAccessors(BindingInvocationDescription binding, int subscriberPrefixLength)
  		{
@@ -16,7 +16,7 @@ index 00b64f30ef..0c40d3232c 100644
  				var pathPart = binding.Path[i];
  				var accessorPart = isLastPart && i < subscriberPrefixLength && !binding.NullableContextEnabled
  					&& pathPart is ConditionalAccess { Part: MemberAccess { Kind: AccessorKind.Property, RequiresCallerGetter: false } terminal }
-@@ -791,7 +794,7 @@ public static class BindingCodeWriter
+@@ -862,7 +865,7 @@ public static class BindingCodeWriter
  
  				// The value of a member is read by the subscriber when it leads to an observed object, by the setter
  				// when it leads to the last part, and by generated getters. Unused local functions cause warnings.
@@ -25,7 +25,7 @@ index 00b64f30ef..0c40d3232c 100644
  
  				if (member.Kind == AccessorKind.Field)
  				{
-@@ -809,9 +812,9 @@ public static class BindingCodeWriter
+@@ -880,9 +883,9 @@ public static class BindingCodeWriter
  						AppendUnsafePropertyGetAccessors(binding.UnsafeAccessorMode, member.MemberName, member.MemberType.GlobalName, member.ContainingType.GlobalName, member.GetterAccessedMembers);
  					}
  
@@ -38,7 +38,7 @@ index 00b64f30ef..0c40d3232c 100644
  						AppendUnsafePropertySetAccessors(binding.UnsafeAccessorMode, member.MemberName, member.MemberType.GlobalName, member.ContainingType.GlobalName);
  					}
 diff --git a/src/Controls/src/BindingSourceGen/PathParser.cs b/src/Controls/src/BindingSourceGen/PathParser.cs
-index 4689f6afc5..6755a90368 100644
+index 4689f6a..6755a90 100644
 --- a/src/Controls/src/BindingSourceGen/PathParser.cs
 +++ b/src/Controls/src/BindingSourceGen/PathParser.cs
 @@ -131,10 +131,10 @@ public class PathParser
@@ -65,10 +65,10 @@ index 4689f6afc5..6755a90368 100644
  	public static bool SetterMutatesNonVariable(IReadOnlyList<IPathPart> path, IReadOnlyList<IPathPart>? readOnlyValueTypeFields = null)
  	{
 diff --git a/src/Controls/src/BindingSourceGen/Setter.cs b/src/Controls/src/BindingSourceGen/Setter.cs
-index 11dd0709c8..2c5b90e1ac 100644
+index 11dd070..8178e7c 100644
 --- a/src/Controls/src/BindingSourceGen/Setter.cs
 +++ b/src/Controls/src/BindingSourceGen/Setter.cs
-@@ -42,6 +42,22 @@ public sealed record Setter(
+@@ -42,6 +42,29 @@ public sealed record Setter(
  		}
  
  		var parts = path as IReadOnlyList<IPathPart> ?? path.ToArray();
@@ -78,11 +78,18 @@ index 11dd0709c8..2c5b90e1ac 100644
 +		{
 +			if (GetDeclaredType(assignedPath[assignedPath.Count - 1]) is TypeDescription declaredType)
 +			{
-+				// After an upcast the target can hold a value that the member can't: it isn't written, as without the cast.
++				var convertedValueExpression = $"({declaredType}){assignedValueExpression}";
++
++				// After an upcast the target can hold a value that the member can't: skip it instead of throwing.
 +				if (parts[parts.Count - 1] is Cast { TargetType.IsValueType: false } && declaredType.GlobalName is not ("object" or "dynamic"))
++				{
 +					valueCheck = $"(object?){assignedValueExpression} is {(declaredType is { IsValueType: true, IsNullable: false } ? "" : "null or ")}{declaredType.GlobalName}";
 +
-+				assignedValueExpression = $"({declaredType}){assignedValueExpression}";
++					// The null check makes the compiler treat the value as nullable, which would add warnings to the app's build.
++					convertedValueExpression += "!";
++				}
++
++				assignedValueExpression = convertedValueExpression;
 +			}
 +
 +			parts = assignedPath;
@@ -91,7 +98,7 @@ index 11dd0709c8..2c5b90e1ac 100644
  		var lastCopyBack = -1;
  		if (guardDereferences && argumentGuard is not null)
  		{
-@@ -131,12 +147,34 @@ public sealed record Setter(
+@@ -131,12 +154,34 @@ public sealed record Setter(
  			}
  		}
  
@@ -127,7 +134,7 @@ index 11dd0709c8..2c5b90e1ac 100644
  	internal static bool RequiresCopyBack(IReadOnlyList<IPathPart> parts, int index)
  	{
 diff --git a/src/Controls/tests/BindingSourceGen.UnitTests/MethodCallTests.cs b/src/Controls/tests/BindingSourceGen.UnitTests/MethodCallTests.cs
-index 122109568a..88aa21322e 100644
+index d7c7157..270e9c2 100644
 --- a/src/Controls/tests/BindingSourceGen.UnitTests/MethodCallTests.cs
 +++ b/src/Controls/tests/BindingSourceGen.UnitTests/MethodCallTests.cs
 @@ -8,6 +8,7 @@ using Xunit;
@@ -138,21 +145,12 @@ index 122109568a..88aa21322e 100644
  public class MethodCallTests
  {
  	[Theory]
-@@ -2544,7 +2545,7 @@ public class MethodCallTests
- 		Assert.Equal(["setter"], values);
- 	}
- 
--	static string?[] RunScenario(string source, Action<string>? checkGenerated = null)
-+	internal static string?[] RunScenario(string source, Action<string>? checkGenerated = null)
- 	{
- 		var compilation = ((CSharpCompilation)SourceGenHelpers.CreateCompilation(source))
- 			.WithAssemblyName($"MethodBindingScenario_{Guid.NewGuid():N}")
 diff --git a/src/Controls/tests/BindingSourceGen.UnitTests/TrailingCastTests.cs b/src/Controls/tests/BindingSourceGen.UnitTests/TrailingCastTests.cs
 new file mode 100644
-index 0000000000..e8022ee64a
+index 0000000..f8a22f5
 --- /dev/null
 +++ b/src/Controls/tests/BindingSourceGen.UnitTests/TrailingCastTests.cs
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,192 @@
 +using Microsoft.Maui.Controls.BindingSourceGen;
 +using Xunit;
 +
@@ -281,6 +279,33 @@ index 0000000000..e8022ee64a
 +			}
 +			""");
 +		Assert.Equal(path.Contains("Number", StringComparison.Ordinal) ? ["Ada", "2"] : ["Bob", "1"], values);
++	}
++
++	[Theory]
++	[InlineData("(string)vm.Any")]
++	[InlineData("vm.Any as string")]
++	[InlineData("(string)vm.Text")]
++	[InlineData("(object)vm.Text")]
++	[InlineData("(System.IComparable)vm.Text")]
++	[InlineData("(object)vm.Number")]
++	[InlineData("(int)vm.Any")]
++	[InlineData("(double)vm.Number")]
++	[InlineData("(int)vm.Day")]
++	public void GeneratedCodeCompilesWithoutWarnings(string path)
++	{
++		var result = SourceGenHelpers.Run($$"""
++			using Microsoft.Maui.Controls;
++			new Label().SetBinding(Label.TextProperty, static (Vm vm) => {{path}}, BindingMode.TwoWay);
++			public class Vm
++			{
++				public object Any { get; set; } = "start";
++				public string Text { get; set; } = "start";
++				public int Number { get; set; }
++				public System.DayOfWeek Day { get; set; }
++			}
++			""");
++
++		AssertExtensions.AssertNoDiagnostics(result);
 +	}
 +
 +	static string Source(string nullable, string body) => $$"""
