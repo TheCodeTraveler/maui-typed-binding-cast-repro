@@ -1,5 +1,7 @@
 # .NET MAUI: `SetBinding` loses the edit when the getter ends in a cast
 
+Issue: [dotnet/maui#42315](https://github.com/dotnet/maui/issues/42315)
+
 `entry.SetBinding(Entry.TextProperty, static (ViewModel vm) => (string)vm.Any)` shows `vm.Any`, but text that the user types never reaches the view model. The generated setter assigns a local variable. Nothing throws, and the build has no warning.
 
 Needs only the .NET SDK 11.0.100 ([global.json](global.json)): no workload, device or emulator. Uses Microsoft.Maui.Controls 11.0.20. All code is in [Program.cs](Program.cs).
