@@ -1,0 +1,83 @@
+name: repro
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: 1
+  DOTNET_NOLOGO: 1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  bug:
+    name: "bug: cast at the end of the getter (${{ matrix.os }})"
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+      - name: "The view model keeps its old value"
+        run: |
+          dotnet run -c Release -- bug | tr -d '\r' | tee run.log
+          grep -Fx 'bug: vm => (string)vm.Any | Entry.Text = edited | view model = start' run.log
+          grep -Fx 'bug: vm => vm.Any as string | Entry.Text = edited | view model = start' run.log
+          grep -Fx 'bug: vm => (string)vm.Text | Entry.Text = edited | view model = start' run.log
+          grep -Fx 'bug: vm => (int)vm.AnyNumber | Picker.SelectedIndex = 2 | view model = 1' run.log
+      - name: "The generated setter assigns a local variable"
+        run: |
+          grep -rhF -A 3 'if (source.Any is string p0)' obj/generated | tr -d '\r' | tee setter.log
+          grep -E '^\s*p0 = value;$' setter.log
+      - name: "A number cast doesn't build, even one-way"
+        run: |
+          if dotnet build -c Release -p:NumberCast=true > build.log; then exit 1; fi
+          grep "error CS8121: An expression of type 'int' cannot be handled by a pattern of type 'double'" build.log
+
+  control:
+    name: "control: no cast, cast in the middle, string path (${{ matrix.os }})"
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+      - name: "The view model gets the edit"
+        run: |
+          dotnet run -c Release -- control | tr -d '\r' | tee run.log
+          grep -Fx 'control: vm => vm.Text | Entry.Text = edited | view model = edited' run.log
+          grep -Fx 'control: vm => ((Child)vm.AnyChild).Name | Entry.Text = edited | view model = edited' run.log
+          grep -Fx 'control: new Binding("Any") | Entry.Text = edited | view model = edited' run.log
+
+  workaround:
+    name: "workaround: remove the cast (${{ matrix.os }})"
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+      - name: "The view model gets the edit"
+        run: |
+          dotnet run -c Release -- workaround | tr -d '\r' | tee run.log
+          grep -Fx 'workaround: vm => vm.Any | Entry.Text = edited | view model = edited' run.log
+          grep -Fx 'workaround: vm => vm.AnyNumber | Picker.SelectedIndex = 2 | view model = 2' run.log

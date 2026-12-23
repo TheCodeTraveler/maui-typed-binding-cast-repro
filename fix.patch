@@ -1,0 +1,320 @@
+diff --git a/src/Controls/src/BindingSourceGen/BindingCodeWriter.cs b/src/Controls/src/BindingSourceGen/BindingCodeWriter.cs
+index 00b64f30ef..0c40d3232c 100644
+--- a/src/Controls/src/BindingSourceGen/BindingCodeWriter.cs
++++ b/src/Controls/src/BindingSourceGen/BindingCodeWriter.cs
+@@ -767,10 +767,13 @@ public static class BindingCodeWriter
+ 
+ 		private void AppendUnsafeAccessors(BindingInvocationDescription binding, int subscriberPrefixLength)
+ 		{
++			var assignedPartIndex = Setter.GetAssignedPath(binding.Path.ToArray()).Count - 1;
++
+ 			// Append unsafe accessors as local methods for members with inaccessible accessors
+ 			for (int i = 0; i < binding.Path.Length; i++)
+ 			{
+ 				bool isLastPart = i == binding.Path.Length - 1;
++				bool isAssignedPart = i == assignedPartIndex;
+ 				var pathPart = binding.Path[i];
+ 				var accessorPart = isLastPart && i < subscriberPrefixLength && !binding.NullableContextEnabled
+ 					&& pathPart is ConditionalAccess { Part: MemberAccess { Kind: AccessorKind.Property, RequiresCallerGetter: false } terminal }
+@@ -791,7 +794,7 @@ public static class BindingCodeWriter
+ 
+ 				// The value of a member is read by the subscriber when it leads to an observed object, by the setter
+ 				// when it leads to the last part, and by generated getters. Unused local functions cause warnings.
+-				bool needsGetter = i < subscriberPrefixLength || (!isLastPart && isWritable) || binding.RequiresAllUnsafeGetters;
++				bool needsGetter = i < subscriberPrefixLength || (!isAssignedPart && isWritable) || binding.RequiresAllUnsafeGetters;
+ 
+ 				if (member.Kind == AccessorKind.Field)
+ 				{
+@@ -809,9 +812,9 @@ public static class BindingCodeWriter
+ 						AppendUnsafePropertyGetAccessors(binding.UnsafeAccessorMode, member.MemberName, member.MemberType.GlobalName, member.ContainingType.GlobalName, member.GetterAccessedMembers);
+ 					}
+ 
+-					if (!member.IsSetterAccessible && isLastPart && isWritable)
++					if (!member.IsSetterAccessible && isAssignedPart && isWritable)
+ 					{
+-						// We only need the unsafe setter if the item is the very last part of the path
++						// We only need the unsafe setter if the item is the part that the setter writes to
+ 						AppendBlankLine();
+ 						AppendUnsafePropertySetAccessors(binding.UnsafeAccessorMode, member.MemberName, member.MemberType.GlobalName, member.ContainingType.GlobalName);
+ 					}
+diff --git a/src/Controls/src/BindingSourceGen/PathParser.cs b/src/Controls/src/BindingSourceGen/PathParser.cs
+index 4689f6afc5..6755a90368 100644
+--- a/src/Controls/src/BindingSourceGen/PathParser.cs
++++ b/src/Controls/src/BindingSourceGen/PathParser.cs
+@@ -131,10 +131,10 @@ public class PathParser
+ 			binding = new ReferenceTypesConditionalAccessTransformer().Transform(binding);
+ 		}
+ 
+-		var parts = binding.Path.ToArray();
+-		for (int i = 0; i < parts.Length; i++)
++		var parts = Setter.GetAssignedPath(binding.Path.ToArray());
++		for (int i = 0; i < parts.Count; i++)
+ 		{
+-			if (i != parts.Length - 1 && !Setter.RequiresCopyBack(parts, i))
++			if (i != parts.Count - 1 && !Setter.RequiresCopyBack(parts, i))
+ 			{
+ 				continue;
+ 			}
+@@ -160,7 +160,7 @@ public class PathParser
+ 	// value-type result is a temporary and cannot be written back. Copy-back statements are also emitted for
+ 	// value-type properties and indexers followed by a reference-type part, so each of them is checked too.
+ 	internal bool SetterMutatesTemporaryOrReadOnlyField(IReadOnlyList<IPathPart> path)
+-		=> SetterMutatesNonVariable(path, _readOnlyValueTypeFields);
++		=> SetterMutatesNonVariable(Setter.GetAssignedPath(path), _readOnlyValueTypeFields);
+ 
+ 	public static bool SetterMutatesNonVariable(IReadOnlyList<IPathPart> path, IReadOnlyList<IPathPart>? readOnlyValueTypeFields = null)
+ 	{
+diff --git a/src/Controls/src/BindingSourceGen/Setter.cs b/src/Controls/src/BindingSourceGen/Setter.cs
+index 11dd0709c8..2c5b90e1ac 100644
+--- a/src/Controls/src/BindingSourceGen/Setter.cs
++++ b/src/Controls/src/BindingSourceGen/Setter.cs
+@@ -42,6 +42,22 @@ public sealed record Setter(
+ 		}
+ 
+ 		var parts = path as IReadOnlyList<IPathPart> ?? path.ToArray();
++		var assignedPath = GetAssignedPath(parts);
++		string? valueCheck = null;
++		if (assignedPath.Count < parts.Count)
++		{
++			if (GetDeclaredType(assignedPath[assignedPath.Count - 1]) is TypeDescription declaredType)
++			{
++				// After an upcast the target can hold a value that the member can't: it isn't written, as without the cast.
++				if (parts[parts.Count - 1] is Cast { TargetType.IsValueType: false } && declaredType.GlobalName is not ("object" or "dynamic"))
++					valueCheck = $"(object?){assignedValueExpression} is {(declaredType is { IsValueType: true, IsNullable: false } ? "" : "null or ")}{declaredType.GlobalName}";
++
++				assignedValueExpression = $"({declaredType}){assignedValueExpression}";
++			}
++
++			parts = assignedPath;
++		}
++
+ 		var lastCopyBack = -1;
+ 		if (guardDereferences && argumentGuard is not null)
+ 		{
+@@ -131,12 +147,34 @@ public sealed record Setter(
+ 			}
+ 		}
+ 
++		if (valueCheck is not null)
++			patternMatchingExpressions.Add(valueCheck);
++
+ 		return new Setter(
+ 			patternMatchingExpressions.ToArray(),
+ 			AssignmentStatement: Assign(accessAccumulator, parts.Count > 0 ? parts[parts.Count - 1] : null, assignedValueExpression, checkCallReceiver),
+ 			CopyBackStatements: copyBackStatements.AsEnumerable().Reverse().ToArray());
+ 	}
+ 
++	// A cast at the end of the path converts the value that was read, so the setter writes to the part before it.
++	internal static IReadOnlyList<IPathPart> GetAssignedPath(IReadOnlyList<IPathPart> path)
++	{
++		var count = path.Count;
++		while (count > 0 && path[count - 1] is Cast)
++			count--;
++
++		return count == 0 || count == path.Count ? path : path.Take(count).ToArray();
++	}
++
++	private static TypeDescription? GetDeclaredType(IPathPart part) => part switch
++	{
++		ConditionalAccess conditional => GetDeclaredType(conditional.Part),
++		MemberAccess member => member.MemberType,
++		IndexAccess index => index.ResultType,
++		AttachedPropertyAccess attached => attached.PropertyType,
++		_ => null,
++	};
++
+ 	// Fields and array elements are variables; value-type properties and indexers return a copy.
+ 	internal static bool RequiresCopyBack(IReadOnlyList<IPathPart> parts, int index)
+ 	{
+diff --git a/src/Controls/tests/BindingSourceGen.UnitTests/MethodCallTests.cs b/src/Controls/tests/BindingSourceGen.UnitTests/MethodCallTests.cs
+index 122109568a..88aa21322e 100644
+--- a/src/Controls/tests/BindingSourceGen.UnitTests/MethodCallTests.cs
++++ b/src/Controls/tests/BindingSourceGen.UnitTests/MethodCallTests.cs
+@@ -8,6 +8,7 @@ using Xunit;
+ 
+ namespace BindingSourceGen.UnitTests;
+ 
++[Collection(nameof(MethodCallTests))]
+ public class MethodCallTests
+ {
+ 	[Theory]
+@@ -2544,7 +2545,7 @@ public class MethodCallTests
+ 		Assert.Equal(["setter"], values);
+ 	}
+ 
+-	static string?[] RunScenario(string source, Action<string>? checkGenerated = null)
++	internal static string?[] RunScenario(string source, Action<string>? checkGenerated = null)
+ 	{
+ 		var compilation = ((CSharpCompilation)SourceGenHelpers.CreateCompilation(source))
+ 			.WithAssemblyName($"MethodBindingScenario_{Guid.NewGuid():N}")
+diff --git a/src/Controls/tests/BindingSourceGen.UnitTests/TrailingCastTests.cs b/src/Controls/tests/BindingSourceGen.UnitTests/TrailingCastTests.cs
+new file mode 100644
+index 0000000000..e8022ee64a
+--- /dev/null
++++ b/src/Controls/tests/BindingSourceGen.UnitTests/TrailingCastTests.cs
+@@ -0,0 +1,165 @@
++using Microsoft.Maui.Controls.BindingSourceGen;
++using Xunit;
++
++namespace BindingSourceGen.UnitTests;
++
++[Collection(nameof(MethodCallTests))]
++public class TrailingCastTests
++{
++	[Fact]
++	public void SetterWritesThePartBeforeACastAtTheEnd()
++	{
++		var setter = Setter.From(
++			[
++				new MemberAccess("A"),
++				new ConditionalAccess(new MemberAccess("B", MemberType: new TypeDescription("object"))),
++				new Cast(new TypeDescription("string")),
++			]);
++
++		Assert.Equal(["source.A is {} p0"], setter.PatternMatchingExpressions);
++		Assert.Equal("p0.B = (object)value;", setter.AssignmentStatement);
++	}
++
++	[Theory]
++	[InlineData("static (Vm vm) => vm.Any")]
++	[InlineData("static (Vm vm) => (string)vm.Any")]
++	[InlineData("static (Vm vm) => vm.Any as string")]
++	[InlineData("static (Vm vm) => ((string)vm.Any)")]
++	[InlineData("static (Vm vm) => (string)(object)vm.Any")]
++	[InlineData("static (Vm vm) => (string?)vm.Null")]
++	[InlineData("static (Vm vm) => (object)vm.Text")]
++	[InlineData("static (Vm vm) => (string)vm.Text")]
++	[InlineData("static (Vm vm) => (string)vm.Values[\"key\"]")]
++	[InlineData("static (Vm vm) => (string)vm.Child.Any")]
++	[InlineData("static (Vm vm) => (string?)vm.MaybeChild?.Any")]
++	[InlineData("static (Vm vm) => (string)((Vm)vm.AnyChild).Any")]
++	[InlineData("static (Vm vm) => (string)vm.Struct.Any")]
++	public void TwoWayBindingWritesTheMemberBeforeACast(string getter)
++	{
++		foreach (var nullable in new[] { "enable", "disable" })
++		{
++			if (nullable == "disable" && getter.Contains("string?", StringComparison.Ordinal))
++				continue;
++			var values = MethodCallTests.RunScenario(Source(nullable, $$"""
++				var label = new Label { BindingContext = vm };
++				label.SetBinding(Label.TextProperty, {{getter}}, BindingMode.TwoWay);
++				label.Text = "edited";
++				return [string.Join(",", vm.All())];
++				"""));
++			Assert.Single(values[0]!.Split(','), "edited");
++		}
++	}
++
++	[Theory]
++	[InlineData("static (Vm vm) => (int)vm.AnyNumber")]
++	[InlineData("static (Vm vm) => (int)vm.Number")]
++	[InlineData("static (Vm vm) => (int?)vm.Number")]
++	[InlineData("static (Vm vm) => vm.AnyNumber as int?")]
++	public void TwoWayBindingWritesTheMemberBeforeAValueTypeCast(string getter)
++	{
++		var values = MethodCallTests.RunScenario(Source("enable", $$"""
++			var picker = new Picker { BindingContext = vm, ItemsSource = new[] { "a", "b", "c" } };
++			picker.SetBinding(Picker.SelectedIndexProperty, {{getter}}, BindingMode.TwoWay);
++			picker.SelectedIndex = 2;
++			return [string.Join(",", vm.AllNumbers())];
++			"""));
++		Assert.Single(values[0]!.Split(','), "2");
++	}
++
++	[Theory]
++	[InlineData("(string)vm.Secret")]
++	[InlineData("(string)vm._field")]
++	[InlineData("(string)vm.ReadablePrivateSet")]
++	public void TwoWayBindingWritesAnInaccessibleMemberBeforeACast(string path)
++	{
++		var values = MethodCallTests.RunScenario($$"""
++			#nullable enable
++			using Microsoft.Maui.Controls;
++			public class Vm
++			{
++				private object Secret { get; set; } = "start";
++				private object _field = "start";
++				public object ReadablePrivateSet { get; private set; } = "start";
++				public static string?[] Run()
++				{
++					var vm = new Vm();
++					var label = new Label { BindingContext = vm };
++					label.SetBinding(Label.TextProperty, static (Vm vm) => {{path}}, BindingMode.TwoWay);
++					label.Text = "edited";
++					return [$"{vm.Secret},{vm._field},{vm.ReadablePrivateSet}"];
++				}
++			}
++			public static class Scenario { public static string?[] Run() => Vm.Run(); }
++			""");
++		Assert.Single(values[0]!.Split(','), "edited");
++	}
++
++	[Theory]
++	[InlineData("vm.SelectedPet")]
++	[InlineData("(object)vm.SelectedPet")]
++	[InlineData("vm.SelectedPet as object")]
++	[InlineData("vm.Number")]
++	[InlineData("(object)vm.Number")]
++	public void TwoWayBindingSkipsAValueOfAnotherTypeAfterAnUpcast(string path)
++	{
++		var values = MethodCallTests.RunScenario($$"""
++			#nullable enable
++			using Microsoft.Maui.Controls;
++			public record Pet(string Name);
++			public class Vm
++			{
++				public Pet SelectedPet { get; set; } = new("Ada");
++				public int Number { get; set; } = 1;
++			}
++			public static class Scenario
++			{
++				public static string?[] Run()
++				{
++					var vm = new Vm();
++					var picker = new Picker { BindingContext = vm, ItemsSource = new object[] { new Pet("Bob"), 2, "other" } };
++					picker.SetBinding(Picker.SelectedItemProperty, static (Vm vm) => {{path}}, BindingMode.TwoWay);
++					picker.SelectedIndex = 0;
++					picker.SelectedIndex = 1;
++					picker.SelectedIndex = 2;
++					return [vm.SelectedPet.Name, vm.Number.ToString()];
++				}
++			}
++			""");
++		Assert.Equal(path.Contains("Number", StringComparison.Ordinal) ? ["Ada", "2"] : ["Bob", "1"], values);
++	}
++
++	static string Source(string nullable, string body) => $$"""
++		#nullable {{nullable}}
++		using System.Collections.Generic;
++		using Microsoft.Maui.Controls;
++		public struct Holder { public object Any { get; set; } }
++		public class Vm
++		{
++			public string Text { get; set; } = "start";
++			public object Any { get; set; } = "start";
++			public object{{(nullable == "enable" ? "?" : "")}} Null { get; set; }
++			public object AnyNumber { get; set; } = 1;
++			public int Number { get; set; } = 1;
++			public Holder Struct { get; set; } = new Holder { Any = "start" };
++			public Vm Child => MaybeChild!;
++			public Vm{{(nullable == "enable" ? "?" : "")}} MaybeChild { get; set; }
++			public object AnyChild => MaybeChild!;
++			public Dictionary<string, object> Values { get; } = new() { ["key"] = "start" };
++			public IEnumerable<object{{(nullable == "enable" ? "?" : "")}}> All()
++			{
++				yield return Text; yield return Any; yield return Null; yield return Values["key"]; yield return Struct.Any;
++				if (MaybeChild is not null)
++					yield return MaybeChild.Any;
++			}
++			public IEnumerable<object> AllNumbers() { yield return AnyNumber; yield return Number; }
++		}
++		public static class Scenario
++		{
++			public static string{{(nullable == "enable" ? "?" : "")}}[] Run()
++			{
++				var vm = new Vm { MaybeChild = new Vm() };
++				{{body}}
++			}
++		}
++		""";
++}
